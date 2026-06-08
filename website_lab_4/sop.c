@@ -117,16 +117,21 @@ void create_players(int n, int money, int *res_w, int bet_r, int bet_w) {
 void dealer_work(int n, int *res_w, int bet_r) {
     srand(getpid() ^ time(NULL));
     (void)res_w;
-    (void)n;
-    // receive bets from the shared pipe until every player disconnects (EOF)
+    // collect one bet from each player, print it, then draw the lucky number
     bet_msg msg;
     ssize_t count;
-    while ((count = TEMP_FAILURE_RETRY(read(bet_r, &msg, sizeof(msg)))) > 0) {
+    for (int i = 0; i < n; i++) {
+        count = TEMP_FAILURE_RETRY(read(bet_r, &msg, sizeof(msg)));
+        if (count < 0)
+            ERR("dealer read bet");
+        if (count == 0)  // a player left before betting
+            break;
         if (count != sizeof(msg))
             ERR("dealer short read");
+        printf("Dealer: %d placed %d on %d\n", msg.pid, msg.amount, msg.number);
     }
-    if (count < 0)
-        ERR("dealer read bet");
+    int lucky = rand() % (MAX_NUMBER + 1);
+    printf("Dealer: %d is the lucky number.\n", lucky);
 }
 
 int main(int argc, char **argv) {
