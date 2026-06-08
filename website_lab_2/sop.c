@@ -168,6 +168,18 @@ void create_players(int n, int m, int *s2p, int *p2s) {
     }
 }
 
+// drop a player: announce, close both server ends, mark inactive.
+void drop_player(int idx, int *active, int *s2p, int *p2s) {
+    if (!active[idx])
+        return;
+    printf("Lost connection with player %d, continuing without it\n", idx + 1);
+    active[idx] = 0;
+    if (TEMP_FAILURE_RETRY(close(s2p[2 * idx + 1])) < 0)
+        ERR("close");
+    if (TEMP_FAILURE_RETRY(close(p2s[2 * idx])) < 0)
+        ERR("close");
+}
+
 // server keeps: write of every s2p (s2p[2*i+1]), read of every p2s (p2s[2*i]).
 void server_work(int n, int m, int *s2p, int *p2s) {
     for (int i = 0; i < n; i++) {
@@ -177,25 +189,77 @@ void server_work(int n, int m, int *s2p, int *p2s) {
             ERR("close");
     }
 
-    // M rounds: announce, send new_round, collect a card from every player
+    int *active = malloc(sizeof(int) * n);
+    int *points = malloc(sizeof(int) * n);
+    int *card = malloc(sizeof(int) * n);
+    if (NULL == active || NULL == points || NULL == card)
+        ERR("malloc");
+    for (int i = 0; i < n; i++) {
+        active[i] = 1;
+        points[i] = 0;
+    }
+
     for (int r = 0; r < m; r++) {
         printf("NEW ROUND\n");
-        for (int i = 0; i < n; i++)
-            send_msg(s2p[2 * i + 1], MSG_NEW_ROUND, 0);
+        // announce new round to every still-connected player
         for (int i = 0; i < n; i++) {
-            int type, card;
-            if (recv_msg(p2s[2 * i], &type, &card) && type == MSG_CARD)
-                printf("Player %d played card %d\n", i + 1, card);
+            if (!active[i])
+                continue;
+            if (send_msg(s2p[2 * i + 1], MSG_NEW_ROUND, 0) < 0)
+                drop_player(i, active, s2p, p2s);
+        }
+        // collect a card from every still-connected player
+        int best = -1;
+        for (int i = 0; i < n; i++) {
+            card[i] = -1;
+            if (!active[i])
+                continue;
+            int type, value;
+            if (recv_msg(p2s[2 * i], &type, &value) != 1 || type != MSG_CARD) {
+                drop_player(i, active, s2p, p2s);
+                continue;
+            }
+            card[i] = value;
+            printf("Player %d played card %d\n", i + 1, value);
+            if (value > best)
+                best = value;
+        }
+        // count winners (highest card)
+        int winners = 0;
+        for (int i = 0; i < n; i++)
+            if (active[i] && card[i] == best)
+                winners++;
+        int share = winners > 0 ? n / winners : 0;
+        // send each player its points for the round (0 on loss)
+        for (int i = 0; i < n; i++) {
+            if (!active[i])
+                continue;
+            int gained = (card[i] == best) ? share : 0;
+            if (send_msg(s2p[2 * i + 1], MSG_POINTS, gained) < 0) {
+                drop_player(i, active, s2p, p2s);
+                continue;
+            }
+            points[i] += gained;
         }
     }
 
-    // close server ends so players see EOF and terminate
+    // results table
+    printf("=== RESULTS ===\n");
+    for (int i = 0; i < n; i++)
+        printf("Player %d: %d points\n", i + 1, points[i]);
+
+    // close remaining server ends so active players see EOF and terminate
     for (int i = 0; i < n; i++) {
+        if (!active[i])
+            continue;
         if (TEMP_FAILURE_RETRY(close(s2p[2 * i + 1])) < 0)
             ERR("close");
         if (TEMP_FAILURE_RETRY(close(p2s[2 * i])) < 0)
             ERR("close");
     }
+    free(active);
+    free(points);
+    free(card);
 }
 
 int main(int argc, char **argv) {
