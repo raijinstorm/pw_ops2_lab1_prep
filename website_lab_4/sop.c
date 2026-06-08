@@ -27,6 +27,14 @@
 #define MAX_NUMBER 36          // roulette numbers in [0,36]
 #define PAYOUT 35              // 35:1 payout
 
+// fixed-size bet message, tagged with sender pid; fits in PIPE_BUF so a
+// single write from any player to the shared pipe is atomic
+typedef struct bet_msg {
+    pid_t pid;
+    int amount;
+    int number;
+} bet_msg;
+
 void usage(char *name) {
     fprintf(stderr, "USAGE: %s N M\n", name);
     fprintf(stderr, "N >= 1 - number of players\n");
@@ -57,10 +65,18 @@ void sigchld_handler(int sig) {
     }
 }
 
-// one player process: announce intentions and leave (stage 1)
+// one player process: announce, then send a single bet to the dealer (stage 2)
 void player_work(int money, int bet_w, int res_r) {
     srand(getpid() ^ time(NULL));
     printf("%d: I have %d and I'm going to play roulette.\n", getpid(), money);
+
+    bet_msg msg;
+    msg.pid = getpid();
+    msg.amount = 1 + rand() % money;              // stake within balance, >= 1
+    msg.number = rand() % (MAX_NUMBER + 1);        // pick a number in [0,36]
+    if (TEMP_FAILURE_RETRY(write(bet_w, &msg, sizeof(msg))) < 0)
+        ERR("player write bet");
+
     if (TEMP_FAILURE_RETRY(close(bet_w)))
         ERR("close");
     if (TEMP_FAILURE_RETRY(close(res_r)))
@@ -100,9 +116,17 @@ void create_players(int n, int money, int *res_w, int bet_r, int bet_w) {
 
 void dealer_work(int n, int *res_w, int bet_r) {
     srand(getpid() ^ time(NULL));
-    (void)bet_r;
     (void)res_w;
     (void)n;
+    // receive bets from the shared pipe until every player disconnects (EOF)
+    bet_msg msg;
+    ssize_t count;
+    while ((count = TEMP_FAILURE_RETRY(read(bet_r, &msg, sizeof(msg)))) > 0) {
+        if (count != sizeof(msg))
+            ERR("dealer short read");
+    }
+    if (count < 0)
+        ERR("dealer read bet");
 }
 
 int main(int argc, char **argv) {
