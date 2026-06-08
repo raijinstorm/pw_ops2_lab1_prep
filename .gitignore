@@ -1,0 +1,8 @@
+# compiled binaries
+sop
+*.o
+a.out
+
+# scratch / runtime artifacts
+*.fifo
+core
