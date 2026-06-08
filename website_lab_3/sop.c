@@ -43,8 +43,14 @@
 #define MSG_ATTEMPT 2  // student -> teacher: (pid, stage, attempt)
 #define MSG_VERDICT 3  // teacher -> student: value = 1 pass, 0 fail
 
+#define ALARM_SECONDS 2
+
 // base points per stage (1-indexed stage in [1,NUM_STAGES])
 static const int stage_points[NUM_STAGES] = {3, 6, 7, 5};
+
+volatile sig_atomic_t time_is_up = 0;
+
+void sigalrm_handler(int sig) { time_is_up = 1; }
 
 // inclusive random integer in [lo,hi]
 int rand_range(int lo, int hi) { return lo + rand() % (hi - lo + 1); }
@@ -116,9 +122,20 @@ void student_work(int in, int R) {
             ms_sleep(rand_range(MIN_WAIT_MS, MAX_WAIT_MS));
             int attempt = k + rand_range(MIN_ATTEMPT, MAX_ATTEMPT);
             pack_msg(msg, MSG_ATTEMPT, getpid(), stage, attempt);
-            if (TEMP_FAILURE_RETRY(write(R, msg, MSG_SIZE)) < 0)
+            // broken shared pipe (EPIPE) means the teacher left -> out of time
+            if (TEMP_FAILURE_RETRY(write(R, msg, MSG_SIZE)) < 0) {
+                if (errno == EPIPE) {
+                    printf("Student %d: Oh no, I haven't finished stage %d. I need more time.\n", getpid(), stage);
+                    return;
+                }
                 ERR("student write attempt");
+            }
             c = TEMP_FAILURE_RETRY(read(in, msg, MSG_SIZE));
+            if (c == 0) {
+                // EOF on individual pipe: the teacher closed it -> out of time
+                printf("Student %d: Oh no, I haven't finished stage %d. I need more time.\n", getpid(), stage);
+                return;
+            }
             if (c != MSG_SIZE)
                 ERR("student read verdict");
             passed = msg[3];
@@ -180,12 +197,21 @@ int find_student(int *pids, int n, int pid) {
     return -1;
 }
 
-// teacher grades attempts until every student has cleared all stages
+// teacher grades attempts until every student finishes or time runs out
 void teach(int n, int *to, int *pids, int R, int *points) {
     int msg[MSG_INTS];
     int finished = 0;
     while (finished < n) {
-        ssize_t c = TEMP_FAILURE_RETRY(read(R, msg, MSG_SIZE));
+        // deliberately NOT TEMP_FAILURE_RETRY: SIGALRM must interrupt this read
+        ssize_t c = read(R, msg, MSG_SIZE);
+        if (c < 0) {
+            if (errno == EINTR) {
+                if (time_is_up)
+                    break;
+                continue;
+            }
+            ERR("teacher read attempt");
+        }
         if (c == 0)
             break;  // all students gone
         if (c != MSG_SIZE)
@@ -199,8 +225,12 @@ void teach(int n, int *to, int *pids, int R, int *points) {
         int d = stage_points[stage - 1] + rand_range(MIN_DIFF, MAX_DIFF);
         int pass = attempt >= d;
         pack_msg(msg, MSG_VERDICT, pid, stage, pass);
-        if (TEMP_FAILURE_RETRY(write(to[i], msg, MSG_SIZE)) < 0)
+        // a student that already timed out may be gone; broken link must not be fatal
+        if (TEMP_FAILURE_RETRY(write(to[i], msg, MSG_SIZE)) < 0) {
+            if (errno == EPIPE)
+                continue;
             ERR("teacher write verdict");
+        }
         if (pass) {
             points[i] += stage_points[stage - 1];
             printf("Teacher: Student %d finished stage %d\n", pid, stage);
@@ -223,6 +253,8 @@ int main(int argc, char **argv) {
         ERR("setting SIGPIPE handler");
     if (sethandler(sigchld_handler, SIGCHLD))
         ERR("setting SIGCHLD handler");
+    if (sethandler(sigalrm_handler, SIGALRM))
+        ERR("setting SIGALRM handler");
 
     srand(getpid());
 
@@ -241,10 +273,18 @@ int main(int argc, char **argv) {
 
     printf("Teacher: %d\n", getpid());
     take_attendance(n, to, pids, R[0]);
+
+    alarm(ALARM_SECONDS);  // start the lab clock
     teach(n, to, pids, R[0], points);
 
+    if (time_is_up) {
+        printf("Teacher: END OF TIME!\n");
+        for (int i = 0; i < n; i++)
+            printf("Teacher: %d - %d\n", pids[i], points[i]);
+    }
     printf("Teacher: IT'S FINALLY OVER!\n");
 
+    // closing the individual pipes signals leftover students that time is up
     for (int i = 0; i < n; i++)
         if (TEMP_FAILURE_RETRY(close(to[i])))
             ERR("close");
