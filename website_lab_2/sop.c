@@ -33,6 +33,8 @@
 #define MSG_CARD 2
 #define MSG_POINTS 3
 
+#define FAIL_PROMILLE 50  // 5% = 50/1000 chance of player failure per round
+
 // build a 16-byte zero-padded message carrying (type,value) and write it to fd.
 // returns -1 on broken pipe (EPIPE), 0 on success.
 int send_msg(int fd, int type, int value) {
@@ -129,6 +131,15 @@ void player_work(int n, int *s2p, int *p2s, int idx, int m) {
     while (recv_msg(rfd, &type, &value) == 1) {
         if (type != MSG_NEW_ROUND || left == 0)
             continue;
+        // 5% chance of premature failure once the round started
+        if (rand() % 1000 < FAIL_PROMILLE) {
+            free(used);
+            if (TEMP_FAILURE_RETRY(close(rfd)) < 0)
+                ERR("close");
+            if (TEMP_FAILURE_RETRY(close(wfd)) < 0)
+                ERR("close");
+            exit(EXIT_SUCCESS);
+        }
         int k = rand() % left;  // k-th remaining card
         int card = 0;
         for (int i = 0; i < m; i++) {
