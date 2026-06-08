@@ -28,12 +28,18 @@
 
 #define MSG_SIZE 16
 
-// build a 16-byte zero-padded message carrying one int and write it to fd.
+// message types (stored as first int in the 16-byte frame)
+#define MSG_NEW_ROUND 1
+#define MSG_CARD 2
+#define MSG_POINTS 3
+
+// build a 16-byte zero-padded message carrying (type,value) and write it to fd.
 // returns -1 on broken pipe (EPIPE), 0 on success.
-int send_msg(int fd, int value) {
+int send_msg(int fd, int type, int value) {
     char buf[MSG_SIZE];
     memset(buf, 0, MSG_SIZE);
-    *((int *)buf) = value;
+    ((int *)buf)[0] = type;
+    ((int *)buf)[1] = value;
     ssize_t c = TEMP_FAILURE_RETRY(write(fd, buf, MSG_SIZE));
     if (c < 0) {
         if (errno == EPIPE)
@@ -43,15 +49,16 @@ int send_msg(int fd, int value) {
     return 0;
 }
 
-// read a 16-byte message into *value. returns 1 on success, 0 on EOF.
-int recv_msg(int fd, int *value) {
+// read a 16-byte message into *type,*value. returns 1 on success, 0 on EOF.
+int recv_msg(int fd, int *type, int *value) {
     char buf[MSG_SIZE];
     ssize_t c = TEMP_FAILURE_RETRY(read(fd, buf, MSG_SIZE));
     if (c < 0)
         ERR("read");
     if (0 == c)
         return 0;
-    *value = *((int *)buf);
+    *type = ((int *)buf)[0];
+    *value = ((int *)buf)[1];
     return 1;
 }
 
@@ -111,10 +118,32 @@ void player_work(int n, int *s2p, int *p2s, int idx, int m) {
     if (TEMP_FAILURE_RETRY(close(p2s[2 * idx])) < 0)
         ERR("close");
 
-    // send a single random nonnegative integer <= M to the server
-    int value = rand() % (m + 1);
-    send_msg(wfd, value);  // ignore broken pipe, we exit anyway
+    // deck of M cards, each usable once
+    char *used = calloc(m, sizeof(char));
+    if (NULL == used)
+        ERR("calloc");
+    int left = m;
 
+    // round loop: wait for new_round, play one random unused card
+    int type, value;
+    while (recv_msg(rfd, &type, &value) == 1) {
+        if (type != MSG_NEW_ROUND || left == 0)
+            continue;
+        int k = rand() % left;  // k-th remaining card
+        int card = 0;
+        for (int i = 0; i < m; i++) {
+            if (!used[i] && k-- == 0) {
+                used[i] = 1;
+                card = i + 1;  // cards numbered 1..M
+                break;
+            }
+        }
+        left--;
+        if (send_msg(wfd, MSG_CARD, card) < 0)
+            break;  // server gone
+    }
+
+    free(used);
     if (TEMP_FAILURE_RETRY(close(rfd)) < 0)
         ERR("close");
     if (TEMP_FAILURE_RETRY(close(wfd)) < 0)
@@ -139,22 +168,28 @@ void create_players(int n, int m, int *s2p, int *p2s) {
     }
 }
 
-// server keeps: write of every s2p (sfd[i]), read of every p2s (rfd[i]).
+// server keeps: write of every s2p (s2p[2*i+1]), read of every p2s (p2s[2*i]).
 void server_work(int n, int m, int *s2p, int *p2s) {
-    (void)m;
     for (int i = 0; i < n; i++) {
         if (TEMP_FAILURE_RETRY(close(s2p[2 * i])) < 0)
             ERR("close");
         if (TEMP_FAILURE_RETRY(close(p2s[2 * i + 1])) < 0)
             ERR("close");
     }
-    // collect one number from each player (1-based index in output)
-    for (int i = 0; i < n; i++) {
-        int value;
-        if (recv_msg(p2s[2 * i], &value))
-            printf("Got number %d from player %d\n", value, i + 1);
+
+    // M rounds: announce, send new_round, collect a card from every player
+    for (int r = 0; r < m; r++) {
+        printf("NEW ROUND\n");
+        for (int i = 0; i < n; i++)
+            send_msg(s2p[2 * i + 1], MSG_NEW_ROUND, 0);
+        for (int i = 0; i < n; i++) {
+            int type, card;
+            if (recv_msg(p2s[2 * i], &type, &card) && type == MSG_CARD)
+                printf("Player %d played card %d\n", i + 1, card);
+        }
     }
-    // close server ends
+
+    // close server ends so players see EOF and terminate
     for (int i = 0; i < n; i++) {
         if (TEMP_FAILURE_RETRY(close(s2p[2 * i + 1])) < 0)
             ERR("close");
