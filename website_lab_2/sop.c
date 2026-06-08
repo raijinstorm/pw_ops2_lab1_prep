@@ -26,6 +26,35 @@
 #define MIN_CARDS 5
 #define MAX_CARDS 10
 
+#define MSG_SIZE 16
+
+// build a 16-byte zero-padded message carrying one int and write it to fd.
+// returns -1 on broken pipe (EPIPE), 0 on success.
+int send_msg(int fd, int value) {
+    char buf[MSG_SIZE];
+    memset(buf, 0, MSG_SIZE);
+    *((int *)buf) = value;
+    ssize_t c = TEMP_FAILURE_RETRY(write(fd, buf, MSG_SIZE));
+    if (c < 0) {
+        if (errno == EPIPE)
+            return -1;
+        ERR("write");
+    }
+    return 0;
+}
+
+// read a 16-byte message into *value. returns 1 on success, 0 on EOF.
+int recv_msg(int fd, int *value) {
+    char buf[MSG_SIZE];
+    ssize_t c = TEMP_FAILURE_RETRY(read(fd, buf, MSG_SIZE));
+    if (c < 0)
+        ERR("read");
+    if (0 == c)
+        return 0;
+    *value = *((int *)buf);
+    return 1;
+}
+
 int sethandler(void (*f)(int), int sigNo) {
     struct sigaction act;
     memset(&act, 0, sizeof(struct sigaction));
@@ -58,11 +87,10 @@ void usage(char *name) {
 
 // s2p[2*i] read / s2p[2*i+1] write : server -> player i
 // p2s[2*i] read / p2s[2*i+1] write : player i -> server
-// pipes for players >idx are not created yet, so only close inherited ones (<=idx).
-// player keeps: read of own s2p, write of own p2s. closes everything else.
+// pipes for players >idx are not created yet, so only close inherited ones (<idx).
+// player keeps: read of own s2p (rfd), write of own p2s (wfd). closes everything else.
 void player_work(int n, int *s2p, int *p2s, int idx, int m) {
     (void)n;
-    (void)m;
     srand(getpid() ^ time(NULL));
     int rfd = s2p[2 * idx];
     int wfd = p2s[2 * idx + 1];
@@ -82,6 +110,11 @@ void player_work(int n, int *s2p, int *p2s, int idx, int m) {
         ERR("close");
     if (TEMP_FAILURE_RETRY(close(p2s[2 * idx])) < 0)
         ERR("close");
+
+    // send a single random nonnegative integer <= M to the server
+    int value = rand() % (m + 1);
+    send_msg(wfd, value);  // ignore broken pipe, we exit anyway
+
     if (TEMP_FAILURE_RETRY(close(rfd)) < 0)
         ERR("close");
     if (TEMP_FAILURE_RETRY(close(wfd)) < 0)
@@ -106,7 +139,7 @@ void create_players(int n, int m, int *s2p, int *p2s) {
     }
 }
 
-// server keeps: write of every s2p, read of every p2s. closes the others.
+// server keeps: write of every s2p (sfd[i]), read of every p2s (rfd[i]).
 void server_work(int n, int m, int *s2p, int *p2s) {
     (void)m;
     for (int i = 0; i < n; i++) {
@@ -115,7 +148,13 @@ void server_work(int n, int m, int *s2p, int *p2s) {
         if (TEMP_FAILURE_RETRY(close(p2s[2 * i + 1])) < 0)
             ERR("close");
     }
-    // close server ends, players exit on EOF
+    // collect one number from each player (1-based index in output)
+    for (int i = 0; i < n; i++) {
+        int value;
+        if (recv_msg(p2s[2 * i], &value))
+            printf("Got number %d from player %d\n", value, i + 1);
+    }
+    // close server ends
     for (int i = 0; i < n; i++) {
         if (TEMP_FAILURE_RETRY(close(s2p[2 * i + 1])) < 0)
             ERR("close");
