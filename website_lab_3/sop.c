@@ -24,12 +24,36 @@
 #define MIN_STUDENTS 3
 #define MAX_STUDENTS 20
 
+#define NUM_STAGES 4
+#define MIN_SKILL 3
+#define MAX_SKILL 9
+#define MIN_WAIT_MS 100
+#define MAX_WAIT_MS 500
+#define MIN_ATTEMPT 1
+#define MAX_ATTEMPT 20
+#define MIN_DIFF 1
+#define MAX_DIFF 20
+
 // fixed-size frame: type, pid, stage, value -> one atomic write (<= PIPE_BUF)
 #define MSG_INTS 4
 #define MSG_SIZE (MSG_INTS * (int)sizeof(int))
 
 // message types
-#define MSG_ATTEND 1  // teacher -> student: take attendance
+#define MSG_ATTEND 1   // teacher -> student: take attendance; student -> teacher: HERE reply
+#define MSG_ATTEMPT 2  // student -> teacher: (pid, stage, attempt)
+#define MSG_VERDICT 3  // teacher -> student: value = 1 pass, 0 fail
+
+// base points per stage (1-indexed stage in [1,NUM_STAGES])
+static const int stage_points[NUM_STAGES] = {3, 6, 7, 5};
+
+// inclusive random integer in [lo,hi]
+int rand_range(int lo, int hi) { return lo + rand() % (hi - lo + 1); }
+
+void ms_sleep(int ms) {
+    struct timespec req = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    while (nanosleep(&req, &req) < 0 && errno == EINTR)
+        ;
+}
 
 int sethandler(void (*f)(int), int sigNo) {
     struct sigaction act;
@@ -70,6 +94,7 @@ void pack_msg(int *buf, int type, int pid, int stage, int value) {
 
 void student_work(int in, int R) {
     srand(getpid());
+    int k = rand_range(MIN_SKILL, MAX_SKILL);
     printf("Student: %d\n", getpid());
 
     int msg[MSG_INTS];
@@ -77,12 +102,29 @@ void student_work(int in, int R) {
     ssize_t c = TEMP_FAILURE_RETRY(read(in, msg, MSG_SIZE));
     if (c < 0)
         ERR("student read");
-    if (c == MSG_SIZE && msg[0] == MSG_ATTEND) {
-        printf("Student %d: HERE!\n", getpid());
-        pack_msg(msg, MSG_ATTEND, getpid(), 0, 0);
-        if (TEMP_FAILURE_RETRY(write(R, msg, MSG_SIZE)) < 0)
-            ERR("student write R");
+    if (c != MSG_SIZE || msg[0] != MSG_ATTEND)
+        return;
+    printf("Student %d: HERE!\n", getpid());
+    pack_msg(msg, MSG_ATTEND, getpid(), 0, 0);
+    if (TEMP_FAILURE_RETRY(write(R, msg, MSG_SIZE)) < 0)
+        ERR("student write R");
+
+    // work through the stages, retrying each until it passes
+    for (int stage = 1; stage <= NUM_STAGES; stage++) {
+        int passed = 0;
+        while (!passed) {
+            ms_sleep(rand_range(MIN_WAIT_MS, MAX_WAIT_MS));
+            int attempt = k + rand_range(MIN_ATTEMPT, MAX_ATTEMPT);
+            pack_msg(msg, MSG_ATTEMPT, getpid(), stage, attempt);
+            if (TEMP_FAILURE_RETRY(write(R, msg, MSG_SIZE)) < 0)
+                ERR("student write attempt");
+            c = TEMP_FAILURE_RETRY(read(in, msg, MSG_SIZE));
+            if (c != MSG_SIZE)
+                ERR("student read verdict");
+            passed = msg[3];
+        }
     }
+    printf("Student %d: I NAILED IT!\n", getpid());
 }
 
 // fork n students; teacher keeps each student's write end (to[i]), child gets its read end
@@ -116,19 +158,57 @@ void create_students(int n, int *to, int R) {
 }
 
 // teacher takes attendance over the individual pipes, collects HERE replies on R
-void take_attendance(int n, int *to, int R) {
+void take_attendance(int n, int *to, int *pids, int R) {
     int msg[MSG_INTS];
     for (int i = 0; i < n; i++) {
-        pid_t pid = 0;
-        // address student i by reading its HERE reply (we know who answered from the frame)
+        // prompt one student at a time, then read its single HERE reply
         pack_msg(msg, MSG_ATTEND, 0, 0, 0);
         if (TEMP_FAILURE_RETRY(write(to[i], msg, MSG_SIZE)) < 0)
             ERR("teacher write attendance");
         ssize_t c = TEMP_FAILURE_RETRY(read(R, msg, MSG_SIZE));
         if (c != MSG_SIZE)
             ERR("teacher read attendance");
-        pid = msg[1];
-        printf("Teacher: Is %d here?\n", pid);
+        pids[i] = msg[1];
+        printf("Teacher: Is %d here?\n", pids[i]);
+    }
+}
+
+int find_student(int *pids, int n, int pid) {
+    for (int i = 0; i < n; i++)
+        if (pids[i] == pid)
+            return i;
+    return -1;
+}
+
+// teacher grades attempts until every student has cleared all stages
+void teach(int n, int *to, int *pids, int R, int *points) {
+    int msg[MSG_INTS];
+    int finished = 0;
+    while (finished < n) {
+        ssize_t c = TEMP_FAILURE_RETRY(read(R, msg, MSG_SIZE));
+        if (c == 0)
+            break;  // all students gone
+        if (c != MSG_SIZE)
+            ERR("teacher read attempt");
+        if (msg[0] != MSG_ATTEMPT)
+            continue;
+        int pid = msg[1], stage = msg[2], attempt = msg[3];
+        int i = find_student(pids, n, pid);
+        if (i < 0)
+            continue;
+        int d = stage_points[stage - 1] + rand_range(MIN_DIFF, MAX_DIFF);
+        int pass = attempt >= d;
+        pack_msg(msg, MSG_VERDICT, pid, stage, pass);
+        if (TEMP_FAILURE_RETRY(write(to[i], msg, MSG_SIZE)) < 0)
+            ERR("teacher write verdict");
+        if (pass) {
+            points[i] += stage_points[stage - 1];
+            printf("Teacher: Student %d finished stage %d\n", pid, stage);
+            if (stage == NUM_STAGES)
+                finished++;
+        } else {
+            printf("Teacher: Student %d needs to fix stage %d\n", pid, stage);
+        }
     }
 }
 
@@ -150,7 +230,9 @@ int main(int argc, char **argv) {
     if (pipe(R))
         ERR("pipe");
     int *to = malloc(sizeof(int) * n);
-    if (!to)
+    int *pids = malloc(sizeof(int) * n);
+    int *points = calloc(n, sizeof(int));
+    if (!to || !pids || !points)
         ERR("malloc");
 
     create_students(n, to, R[1]);
@@ -158,7 +240,10 @@ int main(int argc, char **argv) {
         ERR("close");
 
     printf("Teacher: %d\n", getpid());
-    take_attendance(n, to, R[0]);
+    take_attendance(n, to, pids, R[0]);
+    teach(n, to, pids, R[0], points);
+
+    printf("Teacher: IT'S FINALLY OVER!\n");
 
     for (int i = 0; i < n; i++)
         if (TEMP_FAILURE_RETRY(close(to[i])))
@@ -166,6 +251,8 @@ int main(int argc, char **argv) {
     if (TEMP_FAILURE_RETRY(close(R[0])))
         ERR("close");
     free(to);
+    free(pids);
+    free(points);
 
     // reap all students
     while (wait(NULL) > 0)
