@@ -161,12 +161,16 @@ void create_children(int n, int* down, int* up)
             case -1:
                 ERR("fork");
             case 0:
-                // close every descriptor of siblings created so far (0..i-1)
+                // close the sibling ends the parent still holds (0..i-1).
+                // the parent already closed down[2*j] (read) and up[2*j+1]
+                // (write) right after forking sibling j, so they are NOT open
+                // here -- closing them again would be EBADF. Only the
+                // parent-retained ends were inherited open by us.
                 for (int j = 0; j < i; j++)
                 {
-                    if (TEMP_FAILURE_RETRY(close(down[2 * j])) || TEMP_FAILURE_RETRY(close(down[2 * j + 1])))
+                    if (TEMP_FAILURE_RETRY(close(down[2 * j + 1])))  // parent's write to sibling
                         ERR("close");
-                    if (TEMP_FAILURE_RETRY(close(up[2 * j])) || TEMP_FAILURE_RETRY(close(up[2 * j + 1])))
+                    if (TEMP_FAILURE_RETRY(close(up[2 * j])))  // parent's read from sibling
                         ERR("close");
                 }
                 // own pipes: keep down-read + up-write, drop the other two ends

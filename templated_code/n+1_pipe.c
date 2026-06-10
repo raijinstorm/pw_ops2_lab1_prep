@@ -170,8 +170,7 @@ void create_children(int n, int* down, int up_w)
                     ERR("close");
                 free(down);
                 child_work(i, tmp[0], up_w);  // tmp[0]=our down-read, up_w=shared up-write
-                if (TEMP_FAILURE_RETRY(close(tmp[0])))
-                    ERR("close");
+                // child_work() already closed tmp[0] and up_w on its way out
                 exit(EXIT_SUCCESS);
         }
         // parent keeps the write end to child i, drops the read end
