@@ -19,6 +19,14 @@
 
 #define FIFO_NAME "/tmp/colony_fifo"
 
+volatile sig_atomic_t running = 1;
+
+void sigint_handler(int sig)
+{
+    (void)sig;
+    running = 0;
+}
+
 int set_handler(void (*f)(int), int sig)
 {
     struct sigaction act = {0};
@@ -76,12 +84,55 @@ int read_graph(const char* path, int adj[][MAX_GRAPH_NODES], int* deg)
     return V;
 }
 
-void child_work(int id, int* neighbors, int deg)
+void child_work(int id, int V, int pipes[][2], int* neighbors, int deg)
 {
     printf("%d:", id);
     for (int i = 0; i < deg; i++)
         printf(" %d", neighbors[i]);
     printf("\n");
+
+    int is_neigh[MAX_GRAPH_NODES] = {0};
+    for (int i = 0; i < deg; i++)
+        is_neigh[neighbors[i]] = 1;
+
+    // keep only: read end of own pipe + write ends of neighbor pipes
+    for (int i = 0; i < V; i++)
+    {
+        if (i == id)
+        {
+            if (close(pipes[i][1]) < 0)
+                ERR("close");
+        }
+        else
+        {
+            if (close(pipes[i][0]) < 0)
+                ERR("close");
+            if (!is_neigh[i] && close(pipes[i][1]) < 0)
+                ERR("close");
+        }
+    }
+
+    // listen until SIGINT interrupts the blocking read
+    char buf[256];
+    while (running)
+    {
+        ssize_t n = read(pipes[id][0], buf, sizeof(buf));
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            ERR("read");
+        }
+        if (n == 0)  // all writers closed
+            break;
+    }
+
+    // release resources: own read end + neighbor write ends
+    if (close(pipes[id][0]) < 0)
+        ERR("close");
+    for (int i = 0; i < V; i++)
+        if (is_neigh[i] && i != id && close(pipes[i][1]) < 0)
+            ERR("close");
 }
 
 int main(int argc, char* argv[])
@@ -99,6 +150,14 @@ int main(int argc, char* argv[])
     if (start < 0 || start >= V || dest < 0 || dest >= V)
         usage(argc, argv);
 
+    if (set_handler(sigint_handler, SIGINT))
+        ERR("sigaction");
+
+    int pipes[MAX_GRAPH_NODES][2];
+    for (int i = 0; i < V; i++)
+        if (pipe(pipes[i]) < 0)
+            ERR("pipe");
+
     for (int i = 0; i < V; i++)
     {
         switch (fork())
@@ -106,13 +165,35 @@ int main(int argc, char* argv[])
             case -1:
                 ERR("fork");
             case 0:
-                child_work(i, adj[i], deg[i]);
+                child_work(i, V, pipes, adj[i], deg[i]);
                 exit(EXIT_SUCCESS);
         }
     }
 
-    while (wait(NULL) > 0)
-        ;
+    // main keeps only the write end to the start node
+    for (int i = 0; i < V; i++)
+    {
+        if (close(pipes[i][0]) < 0)
+            ERR("close");
+        if (i != start && close(pipes[i][1]) < 0)
+            ERR("close");
+    }
+
+    // wait for all nodes (they exit on SIGINT)
+    while (1)
+    {
+        if (wait(NULL) < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            if (errno == ECHILD)
+                break;
+            ERR("wait");
+        }
+    }
+
+    if (close(pipes[start][1]) < 0)
+        ERR("close");
 
     return EXIT_SUCCESS;
 }
