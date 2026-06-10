@@ -40,6 +40,17 @@ void usage(int argc, char* argv[])
     exit(EXIT_FAILURE);
 }
 
+void ms_sleep(unsigned int milli)
+{
+    time_t sec = (int)(milli / 1000);
+    milli = milli - (sec * 1000);
+    struct timespec ts = {0};
+    ts.tv_sec = sec;
+    ts.tv_nsec = milli * 1000000L;
+    if (nanosleep(&ts, &ts))
+        ERR("nanosleep");
+}
+
 int set_handler(void (*f)(int), int sig)
 {
     struct sigaction act = {0};
@@ -113,7 +124,14 @@ void child_work(int k, int M, int pipes[][2]) {
     }
     printf("Node[%d] (%d,%d)  Opened %d descriptors\n", k, x, y, count_descriptors());
 
+
     //handle pipe msgs in a while loop
+
+    srand(getpid());
+
+    int local_suplies = rand() % 3;
+
+
     expedition_t exp;
     while (1) {
         //read from own pipe
@@ -126,6 +144,56 @@ void child_work(int k, int M, int pipes[][2]) {
         }
 
         printf("Expedition %d: arrived at node [%d] (%d,%d)\n", exp.id, k, x, y);
+
+        if (local_suplies > 0) {
+            int room = SUPPLIES_CAPACITY - exp.supplies;
+            int delta = (local_suplies < room) ? local_suplies : room;
+            if (delta < 0)
+                delta = 0;
+            local_suplies -= delta;
+            exp.supplies += delta;
+            printf("Expedition %d: Good stuff\n", exp.id);
+        }
+
+        if (exp.supplies > 0) {
+            printf("Expedition %d: Tomorrow comes\n", exp.id);
+            exp.supplies--;
+            ms_sleep(200);
+
+            // deduped neighbor list (on a 2x2 torus N==S and W==E)
+            int neighbors[4] = {north, south, west, east};
+            int order[4];
+            int n = 0;
+            for (int i = 0; i < 4; i++) {
+                bool dup = false;
+                for (int j = 0; j < n; j++)
+                    if (order[j] == neighbors[i])
+                        dup = true;
+                if (!dup)
+                    order[n++] = neighbors[i];
+            }
+
+            // try a random neighbor, then the rest, skipping collapsed ones (EPIPE)
+            int start = rand() % n;
+            bool delivered = false;
+            for (int i = 0; i < n && !delivered; i++) {
+                int dst = order[(start + i) % n];
+                if (write(pipes[dst][1], &exp, sizeof(expedition_t)) == sizeof(expedition_t))
+                    delivered = true;
+                else if (errno != EPIPE)
+                    ERR("write");
+            }
+
+            // all neighbors collapsed, or 5% bad luck after forwarding -> collapse
+            if (!delivered || rand() % 20 == 0) {
+                printf("Node [%d] (%d, %d): Collapsing\n", k, x, y);
+                break;
+            }
+        }
+        else {
+            printf("Expedition %d: For those who come after\n", exp.id);
+            local_suplies+=2;
+        }
     }
 
 
@@ -168,9 +236,13 @@ int main(int argc, char* argv[])
 
     int total = M * M;
 
+    // writing to a collapsed node's pipe must yield EPIPE, not kill us
+    if (set_handler(SIG_IGN, SIGPIPE))
+        ERR("sigaction");
+
     int pipes[MAX_TOTAL][2];
 
-    for (int i = 0; i < total; i++) 
+    for (int i = 0; i < total; i++)
         if (pipe(pipes[i]) == -1)
             ERR("pipe");
 
@@ -218,7 +290,7 @@ int main(int argc, char* argv[])
         ssize_t n_bytes_read = getline(&buf, &buf_size, fifo_stream);
         if (n_bytes_read == -1)
         {   
-            printf("read 0 bytes from FIFO");
+            printf("[debug] read 0 bytes from FIFO\n");
             break;  // EOF or error
         }
 
@@ -241,9 +313,11 @@ int main(int argc, char* argv[])
         exp.id = curr_id--;
         exp.supplies = SUPPLIES_CAPACITY;
 
-        printf("[debug] written exp to pipe k = %d\n", k);
-        if (write(pipes[k][1], &exp, sizeof(expedition_t)) < 0)
-            ERR("write");
+        if (write(pipes[k][1], &exp, sizeof(expedition_t)) != sizeof(expedition_t)) {
+            if (errno != EPIPE)
+                ERR("write");
+            printf("Expedition %d: failed\n", exp.id);  // node already collapsed
+        }
     }
 
     free(buf);
@@ -252,9 +326,9 @@ int main(int argc, char* argv[])
     exp.id = 0;
     exp.supplies = SUPPLIES_CAPACITY;
 
-    //send id = 0 to all child so that they can finish
-    for (int i = 0; i < total; i++) 
-        if (write(pipes[i][1], &exp, sizeof(expedition_t)) < 0)
+    //send id = 0 to all child so that they can finish (skip already-collapsed nodes)
+    for (int i = 0; i < total; i++)
+        if (write(pipes[i][1], &exp, sizeof(expedition_t)) != sizeof(expedition_t) && errno != EPIPE)
             ERR("write");
 
     while (wait(NULL) > 0)
