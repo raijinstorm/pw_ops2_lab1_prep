@@ -113,6 +113,22 @@ void child_work(int k, int M, int pipes[][2]) {
     }
     printf("Node[%d] (%d,%d)  Opened %d descriptors\n", k, x, y, count_descriptors());
 
+    //handle pipe msgs in a while loop
+    expedition_t exp;
+    while (1) {
+        //read from own pipe
+        if (read(pipes[k][0], &exp, sizeof(expedition_t)) < 0)
+            ERR("read");
+
+        if (exp.id == 0) {
+            printf("Node[%d] (%d,%d) received stop msg from parent\n", k, x, y);
+            break;
+        }
+
+        printf("Expedition %d: arrived at node [%d] (%d,%d)\n", exp.id, k, x, y);
+    }
+
+
     //close all remaining ends
     if (close(pipes[k][0]) < 0)
         ERR("close");
@@ -173,7 +189,73 @@ int main(int argc, char* argv[])
         if (close(pipes[i][0]) < 0)
             ERR("close");
 
+    //create monthershit FIFO
+    unlink(MOTHERSHIP_FIFO);
+
+    if (mkfifo(MOTHERSHIP_FIFO, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP) < 0)
+        if (errno != EEXIST)
+            ERR("create fifo");
+    
+    int fifo;
+    if ((fifo = open(MOTHERSHIP_FIFO, O_RDONLY)) < 0)
+        ERR("open");
+
     printf("Mothership: Opened %d descriptors\n", count_descriptors());
+
+    //reading from FIFO, parsing, sending through pipe
+    FILE* fifo_stream = fdopen(fifo, "r");
+
+    char* buf = NULL;
+    size_t buf_size = 0;
+
+    int curr_id = 100;
+    while (1) {
+        //read
+
+        if (curr_id == 0)
+            break;
+
+        ssize_t n_bytes_read = getline(&buf, &buf_size, fifo_stream);
+        if (n_bytes_read == -1)
+        {   
+            printf("read 0 bytes from FIFO");
+            break;  // EOF or error
+        }
+
+        int x, y;
+        if (sscanf(buf, "SPAWN %d %d", &x, &y) != 2) {
+            printf("Invalid message from fifo: %s", buf);
+            continue;
+        }
+
+        //check for x, y.
+        if (0 > x || x >= M || 0 > y || y >= M) {
+            printf("Received invalid x, y\n");
+            continue;
+        }
+
+        //get index of child
+        int k = x * M + y;
+
+        expedition_t exp;
+        exp.id = curr_id--;
+        exp.supplies = SUPPLIES_CAPACITY;
+
+        printf("[debug] written exp to pipe k = %d\n", k);
+        if (write(pipes[k][1], &exp, sizeof(expedition_t)) < 0)
+            ERR("write");
+    }
+
+    free(buf);
+
+    expedition_t exp;
+    exp.id = 0;
+    exp.supplies = SUPPLIES_CAPACITY;
+
+    //send id = 0 to all child so that they can finish
+    for (int i = 0; i < total; i++) 
+        if (write(pipes[i][1], &exp, sizeof(expedition_t)) < 0)
+            ERR("write");
 
     while (wait(NULL) > 0)
         ;
@@ -183,6 +265,9 @@ int main(int argc, char* argv[])
         if (close(pipes[i][1]) < 0)
             ERR("close");
 
+    //close fifo fd
+    if (close(fifo) < 0)
+            ERR("close fifo:");
     printf("Mothership: %d descriptors are opened\n", count_descriptors());
     return 0;
 }
