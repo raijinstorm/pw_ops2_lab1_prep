@@ -19,6 +19,13 @@
 
 #define FIFO_NAME "/tmp/colony_fifo"
 
+typedef struct
+{
+    int id;
+    int path[MAX_PATH_LENGTH];
+    int path_length;
+} ant_t;
+
 volatile sig_atomic_t running = 1;
 
 void sigint_handler(int sig)
@@ -84,12 +91,14 @@ int read_graph(const char* path, int adj[][MAX_GRAPH_NODES], int* deg)
     return V;
 }
 
-void child_work(int id, int V, int pipes[][2], int* neighbors, int deg)
+void child_work(int id, int V, int dest, int pipes[][2], int* neighbors, int deg)
 {
     printf("%d:", id);
     for (int i = 0; i < deg; i++)
         printf(" %d", neighbors[i]);
     printf("\n");
+
+    srand(getpid());
 
     int is_neigh[MAX_GRAPH_NODES] = {0};
     for (int i = 0; i < deg; i++)
@@ -113,10 +122,10 @@ void child_work(int id, int V, int pipes[][2], int* neighbors, int deg)
     }
 
     // listen until SIGINT interrupts the blocking read
-    char buf[256];
+    ant_t ant;
     while (running)
     {
-        ssize_t n = read(pipes[id][0], buf, sizeof(buf));
+        ssize_t n = read(pipes[id][0], &ant, sizeof(ant));
         if (n < 0)
         {
             if (errno == EINTR)
@@ -125,6 +134,27 @@ void child_work(int id, int V, int pipes[][2], int* neighbors, int deg)
         }
         if (n == 0)  // all writers closed
             break;
+
+        // append self to the ant's path
+        if (ant.path_length < MAX_PATH_LENGTH)
+            ant.path[ant.path_length++] = id;
+
+        if (id == dest)
+        {
+            printf("Ant %d: found food\n", ant.id);
+        }
+        else if (deg == 0 || ant.path_length >= MAX_PATH_LENGTH)
+        {
+            printf("Ant %d: got lost\n", ant.id);
+        }
+        else
+        {
+            int next = neighbors[rand() % deg];
+            if (write(pipes[next][1], &ant, sizeof(ant)) < 0)
+                ERR("write");
+        }
+
+        msleep(100);  // ready for the next ant
     }
 
     // release resources: own read end + neighbor write ends
@@ -165,7 +195,7 @@ int main(int argc, char* argv[])
             case -1:
                 ERR("fork");
             case 0:
-                child_work(i, V, pipes, adj[i], deg[i]);
+                child_work(i, V, dest, pipes, adj[i], deg[i]);
                 exit(EXIT_SUCCESS);
         }
     }
@@ -179,6 +209,25 @@ int main(int argc, char* argv[])
             ERR("close");
     }
 
+    // every 1000 ms send a new ant with a sequential id to the start node
+    int next_id = 1;
+    while (running)
+    {
+        ant_t ant = {0};
+        ant.id = next_id++;
+        ant.path_length = 0;
+        if (write(pipes[start][1], &ant, sizeof(ant)) < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            ERR("write");
+        }
+        msleep(1000);
+    }
+
+    if (close(pipes[start][1]) < 0)
+        ERR("close");
+
     // wait for all nodes (they exit on SIGINT)
     while (1)
     {
@@ -191,9 +240,6 @@ int main(int argc, char* argv[])
             ERR("wait");
         }
     }
-
-    if (close(pipes[start][1]) < 0)
-        ERR("close");
 
     return EXIT_SUCCESS;
 }
