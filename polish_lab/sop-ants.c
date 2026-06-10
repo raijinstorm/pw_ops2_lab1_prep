@@ -159,10 +159,22 @@ void child_work(int id, int V, int dest, int pipes[][2], int* neighbors, int deg
         {
             int next = neighbors[rand() % deg];
             if (write(pipes[next][1], &ant, sizeof(ant)) < 0)
-                ERR("write");
+            {
+                if (errno == EPIPE)  // neighbor collapsed -> ant is lost
+                    printf("Ant %d: got lost\n", ant.id);
+                else
+                    ERR("write");
+            }
         }
 
         msleep(100);  // ready for the next ant
+
+        // 2% chance to collapse after an ant passes through
+        if (rand() % 50 == 0)
+        {
+            printf("Node %d: collapsed\n", id);
+            break;
+        }
     }
 
     // release resources: own read end + neighbor write ends
@@ -190,6 +202,9 @@ int main(int argc, char* argv[])
 
     if (set_handler(sigint_handler, SIGINT))
         ERR("sigaction");
+    // writing to a collapsed node's pipe must yield EPIPE, not kill us
+    if (set_handler(SIG_IGN, SIGPIPE))
+        ERR("sigaction");
 
     unlink(FIFO_NAME);
     if (mkfifo(FIFO_NAME, 0600) < 0)
@@ -200,16 +215,18 @@ int main(int argc, char* argv[])
         if (pipe(pipes[i]) < 0)
             ERR("pipe");
 
+    pid_t pids[MAX_GRAPH_NODES];
     for (int i = 0; i < V; i++)
     {
-        switch (fork())
+        pid_t pid = fork();
+        if (pid < 0)
+            ERR("fork");
+        if (pid == 0)
         {
-            case -1:
-                ERR("fork");
-            case 0:
-                child_work(i, V, dest, pipes, adj[i], deg[i]);
-                exit(EXIT_SUCCESS);
+            child_work(i, V, dest, pipes, adj[i], deg[i]);
+            exit(EXIT_SUCCESS);
         }
+        pids[i] = pid;
     }
 
     // main keeps only the write end to the start node
@@ -237,6 +254,12 @@ int main(int argc, char* argv[])
         {
             if (errno == EINTR)
                 continue;
+            if (errno == EPIPE)  // start node collapsed -> end the whole simulation
+            {
+                for (int i = 0; i < V; i++)
+                    kill(pids[i], SIGINT);
+                break;
+            }
             ERR("write");
         }
 
