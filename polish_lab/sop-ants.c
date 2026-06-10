@@ -142,6 +142,14 @@ void child_work(int id, int V, int dest, int pipes[][2], int* neighbors, int deg
         if (id == dest)
         {
             printf("Ant %d: found food\n", ant.id);
+            // report the discovered path back to the mothership via the FIFO
+            int fw = open(FIFO_NAME, O_WRONLY);
+            if (fw < 0)
+                ERR("open fifo");
+            if (write(fw, &ant, sizeof(ant)) < 0)
+                ERR("write fifo");
+            if (close(fw) < 0)
+                ERR("close fifo");
         }
         else if (deg == 0 || ant.path_length >= MAX_PATH_LENGTH)
         {
@@ -183,6 +191,10 @@ int main(int argc, char* argv[])
     if (set_handler(sigint_handler, SIGINT))
         ERR("sigaction");
 
+    unlink(FIFO_NAME);
+    if (mkfifo(FIFO_NAME, 0600) < 0)
+        ERR("mkfifo");
+
     int pipes[MAX_GRAPH_NODES][2];
     for (int i = 0; i < V; i++)
         if (pipe(pipes[i]) < 0)
@@ -209,7 +221,12 @@ int main(int argc, char* argv[])
             ERR("close");
     }
 
-    // every 1000 ms send a new ant with a sequential id to the start node
+    // O_RDWR so the FIFO always has a writer -> reads return EAGAIN (not EOF) when empty
+    int fifo_rd = open(FIFO_NAME, O_RDWR | O_NONBLOCK);
+    if (fifo_rd < 0)
+        ERR("open fifo");
+
+    // every 1000 ms send a new ant; in between, non-blockingly drain reported paths
     int next_id = 1;
     while (running)
     {
@@ -222,13 +239,26 @@ int main(int argc, char* argv[])
                 continue;
             ERR("write");
         }
+
+        ant_t found;
+        ssize_t n;
+        while ((n = read(fifo_rd, &found, sizeof(found))) == sizeof(found))
+        {
+            printf("Ant %d path:", found.id);
+            for (int i = 0; i < found.path_length; i++)
+                printf(" %d", found.path[i]);
+            printf("\n");
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            ERR("read fifo");
+
         msleep(1000);
     }
 
     if (close(pipes[start][1]) < 0)
         ERR("close");
 
-    // wait for all nodes (they exit on SIGINT)
+    // keep the FIFO reader open while reaping so a late food report can't block a child
     while (1)
     {
         if (wait(NULL) < 0)
@@ -240,6 +270,10 @@ int main(int argc, char* argv[])
             ERR("wait");
         }
     }
+
+    if (close(fifo_rd) < 0)
+        ERR("close fifo");
+    unlink(FIFO_NAME);
 
     return EXIT_SUCCESS;
 }
